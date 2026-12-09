@@ -6,6 +6,10 @@
 #   make regress               compare every test in verif/tests/asm and verif/tests/c
 #   make bp_compare            run everything with BP=none and BP=dm, print the CPI table
 #   make syn SKY130_LIB=<.lib> [CLK_PERIOD=10] [IO_PCT=0.2]   Genus synthesis (SKY130)
+#   make syn_sweep SKY130_LIB=<.lib> [PERIODS="10 8 7 6 5"]  Frequency sweep in Genus
+#   make gls TEST=<name> [GLS_NETLIST=<.v>] [SKY130_VERILOG="<files>"]  Gate-level sim
+#   make pnr_import                                          snapshot Genus netlist+SDC to pnr/inputs/
+#   make pnr CELL_LEF=<.lef> SKY130_LIB=<.lib> [TECH_LEF=<.tlef>]  Innovus PnR (SKY130)
 #   make golden                rebuild verif/golden/ (needs RISC-V gcc + Spike)
 #   make clean
 #
@@ -37,11 +41,36 @@ SPIKE   ?= spike
 PYTHON  ?= python3
 XRUN    ?= xrun
 GENUS   ?= genus
+INNOVUS ?= innovus
 
 # ---- synthesis -------------------------------------------------------------
 SKY130_LIB ?=
 CLK_PERIOD ?= 10
 IO_PCT     ?= 0.2
+SYN_EFFORT ?= high
+TNS_OPTO   ?= true
+PERIODS    ?= 10 8 7 6 5
+
+# ---- gate-level simulation -------------------------------------------------
+GLS_NETLIST     ?= $(NETLIST)
+SKY130_VERILOG  ?=
+SDF             ?=
+GLS_HALF_PERIOD ?= 5.0
+TB_GLS_SRCS     := $(ROOT)/verif/tb/tb_memory.sv $(ROOT)/verif/tb/tb_gls.sv
+
+# ---- place & route ---------------------------------------------------------
+TECH_LEF        ?=
+CELL_LEF        ?=
+SKY130_LIB_SLOW ?=
+SKY130_LIB_FAST ?=
+QRC_TECH        ?=
+CAP_TABLE       ?=
+GDS_MAP         ?=
+CORE_UTIL       ?= 0.60
+ASPECT_RATIO    ?= 1.0
+CORE_MARGIN     ?= 10
+NETLIST         ?= $(if $(wildcard $(ROOT)/pnr/inputs/riscv_core.v),$(ROOT)/pnr/inputs/riscv_core.v,$(BUILD)/syn/netlist/riscv_core.v)
+SDC             ?= $(if $(wildcard $(ROOT)/pnr/inputs/riscv_core.sdc),$(ROOT)/pnr/inputs/riscv_core.sdc,$(BUILD)/syn/netlist/riscv_core.sdc)
 IVERILOG ?= iverilog
 VVP     ?= vvp
 
@@ -88,7 +117,7 @@ endif
 PLUSARGS = +hex=$(SRC)/prog.hex +tohost=$$(cat $(SRC)/tohost.addr) +trace=$(RUN)/rtl_trace.log \
            +max_cycles=$(MAX_CYCLES) $(if $(filter 1,$(WAVES)),+vcd)
 
-.PHONY: sw sim spike compare regress bp_compare syn golden clean
+.PHONY: sw sim spike compare regress bp_compare syn syn_sweep gls gls_regress pnr_import pnr golden clean
 .SECONDARY:
 
 # ---- software --------------------------------------------------------------
@@ -153,13 +182,101 @@ bp_compare:
 	-@$(MAKE) --no-print-directory regress BP=dm
 	@$(PYTHON) $(ROOT)/verif/scripts/bp_report.py $(BUILD)/run_none $(BUILD)/run_dm $(TESTS)
 
+SYN_LIB_EFF := $(if $(SKY130_LIB),$(SKY130_LIB),$(SKY130_LIB_SLOW))
+SYN_DIR     ?= $(BUILD)/syn
+
 syn:
+ifeq ($(SYN_LIB_EFF),)
+	$(error set SKY130_LIB=/path/to/sky130_fd_sc_hd__ss_100C_1v60.lib (or _tt_025C_1v80.lib))
+endif
+	@mkdir -p $(SYN_DIR)
+	cd $(SYN_DIR) && ROOT=$(ROOT) \
+	    SKY130_LIB="$(abspath $(SYN_LIB_EFF))" \
+	    CLK_PERIOD=$(CLK_PERIOD) IO_PCT=$(IO_PCT) \
+	    SYN_EFFORT=$(SYN_EFFORT) TNS_OPTO=$(TNS_OPTO) \
+	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF))" \
+	    CAP_TABLE="$(abspath $(CAP_TABLE))" QRC_TECH="$(abspath $(QRC_TECH))" \
+	    $(GENUS) -files $(ROOT)/syn/scripts/genus.tcl -log genus
+
+syn_sweep:
+ifeq ($(SYN_LIB_EFF),)
+	$(error set SKY130_LIB=/path/to/sky130_fd_sc_hd__ss_100C_1v60.lib)
+endif
+	@for p in $(PERIODS); do \
+	    echo "=== Sweeping CLK_PERIOD=$${p} ns ==="; \
+	    $(MAKE) --no-print-directory syn CLK_PERIOD=$$p SYN_DIR=$(BUILD)/syn_sweep/p_$$p > $(BUILD)/syn_sweep_p$${p}.log 2>&1 || exit 1; \
+	done
+	@echo ""; echo "=== Genus Frequency Sweep Summary ==="
+	@for p in $(PERIODS); do \
+	    echo "--- CLK_PERIOD=$${p} ns ---"; \
+	    grep -E "Timing|Slack|Area|Leaf Instance|Total Area|Worst Neg|Total Neg" $(BUILD)/syn_sweep/p_$$p/reports/qor.rpt || true; \
+	done
+
+# ---- gate-level simulation -------------------------------------------------
+GLS_RUN := $(BUILD)/gls/$(TEST)
+GLS_PLUSARGS = +hex=$(SRC)/prog.hex +tohost=$$(cat $(SRC)/tohost.addr) \
+               +max_cycles=$(MAX_CYCLES) +half_period=$(GLS_HALF_PERIOD) $(if $(filter 1,$(WAVES)),+vcd)
+GLS_DEFS_XRUN := $(if $(SDF),-define SDF_FILE=\"$(abspath $(SDF))\",-define FUNCTIONAL -define UNIT_DELAY)
+GLS_DEFS_IVL  := $(if $(SDF),-DSDF_FILE=\"$(abspath $(SDF))\",-DFUNCTIONAL -DUNIT_DELAY)
+
+gls: $(SW_DEP)
+	@mkdir -p $(GLS_RUN)
+ifeq ($(SIM),xcelium)
+	cd $(GLS_RUN) && $(XRUN) -64bit -sv -timescale 1ns/1ps -access +r -top tb_gls $(GLS_DEFS_XRUN) \
+	    -xmlibdirname $(BUILD)/xcelium_gls.d -l xrun.log \
+	    $(abspath $(SKY130_VERILOG)) $(abspath $(GLS_NETLIST)) $(TB_GLS_SRCS) $(GLS_PLUSARGS) | tee sim.log
+else ifeq ($(SIM),icarus)
+	@mkdir -p $(BUILD)/icarus_gls
+	$(IVERILOG) -g2012 $(IVERILOG_FLAGS_EXTRA) $(GLS_DEFS_IVL) -s tb_gls -o $(BUILD)/icarus_gls/tb.vvp \
+	    $(abspath $(SKY130_VERILOG)) $(abspath $(GLS_NETLIST)) $(TB_GLS_SRCS)
+	cd $(GLS_RUN) && $(VVP) $(VVP_FLAGS_EXTRA) $(BUILD)/icarus_gls/tb.vvp $(GLS_PLUSARGS) | tee sim.log
+else
+	$(error SIM must be xcelium or icarus)
+endif
+
+gls_regress:
+	@mkdir -p $(BUILD)
+	@fails=0; for t in $(TESTS); do \
+	    if $(MAKE) --no-print-directory gls TEST=$$t > $(BUILD)/gls_regress_$$t.log 2>&1 && grep -q "\[tb\] PASS" $(BUILD)/gls_regress_$$t.log; then \
+	        echo "PASS  $$t  [GLS]"; \
+	    else \
+	        echo "FAIL  $$t  [GLS]  (log: build/gls_regress_$$t.log)"; fails=$$((fails + 1)); \
+	    fi; \
+	done; \
+	echo "$$fails failing test(s)"; [ $$fails -eq 0 ]
+
+pnr_import:
+	@if [ ! -f "$(BUILD)/syn/netlist/riscv_core.v" ] || [ ! -f "$(BUILD)/syn/netlist/riscv_core.sdc" ]; then \
+	    echo "ERROR: Run 'make syn' first to generate $(BUILD)/syn/netlist/riscv_core.{v,sdc}"; \
+	    exit 1; \
+	fi
+	@mkdir -p $(ROOT)/pnr/inputs
+	cp $(BUILD)/syn/netlist/riscv_core.v $(BUILD)/syn/netlist/riscv_core.sdc $(ROOT)/pnr/inputs/
+	@echo "Copied Genus netlist and SDC into pnr/inputs/"
+
+pnr:
+ifeq ($(CELL_LEF),)
+	$(error set CELL_LEF=/path/to/sky130_fd_sc_hd.lef (and TECH_LEF=/path/to/sky130_fd_sc_hd.tlef if separate))
+endif
 ifeq ($(SKY130_LIB),)
 	$(error set SKY130_LIB=/path/to/sky130_fd_sc_hd__tt_025C_1v80.lib)
 endif
-	@mkdir -p $(BUILD)/syn
-	cd $(BUILD)/syn && ROOT=$(ROOT) SKY130_LIB=$(SKY130_LIB) CLK_PERIOD=$(CLK_PERIOD) IO_PCT=$(IO_PCT) \
-	    $(GENUS) -files $(ROOT)/syn/scripts/genus.tcl -log genus
+	@if [ ! -f "$(abspath $(NETLIST))" ] || [ ! -f "$(abspath $(SDC))" ]; then \
+	    echo "ERROR: Missing netlist ($(NETLIST)) or SDC ($(SDC))."; \
+	    echo "       Run 'make syn' (and optionally 'make pnr_import'), or pass NETLIST=... SDC=..."; \
+	    exit 1; \
+	fi
+	@mkdir -p $(BUILD)/pnr
+	cd $(BUILD)/pnr && ROOT=$(ROOT) \
+	    NETLIST="$(abspath $(NETLIST))" SDC="$(abspath $(SDC))" \
+	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF))" \
+	    SKY130_LIB="$(abspath $(SKY130_LIB))" \
+	    SKY130_LIB_SLOW="$(abspath $(SKY130_LIB_SLOW))" \
+	    SKY130_LIB_FAST="$(abspath $(SKY130_LIB_FAST))" \
+	    QRC_TECH="$(abspath $(QRC_TECH))" CAP_TABLE="$(abspath $(CAP_TABLE))" \
+	    GDS_MAP="$(abspath $(GDS_MAP))" \
+	    CORE_UTIL=$(CORE_UTIL) ASPECT_RATIO=$(ASPECT_RATIO) CORE_MARGIN=$(CORE_MARGIN) \
+	    $(INNOVUS) -no_gui -init $(ROOT)/pnr/scripts/innovus.tcl -log innovus
 
 golden:
 	@for t in $(TESTS); do \
