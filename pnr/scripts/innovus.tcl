@@ -102,6 +102,11 @@ catch { globalNetConnect $GND_NET -type pgpin -pin VNB -inst * -override }
 globalNetConnect $PWR_NET -type tiehi -inst * -override
 globalNetConnect $GND_NET -type tielo -inst * -override
 
+# Prevent optDesign from picking low-power isolation / probe / scan cells
+foreach pat {*lpflow* *probe* *sdf*} {
+    catch { setDontUse $pat true }
+}
+
 # -----------------------------
 # Floorplan & Pin Placement
 # -----------------------------
@@ -188,19 +193,27 @@ optDesign  -postCTS -hold
 # -----------------------------
 # Routing & Post-Route Optimization
 # -----------------------------
-setNanoRouteMode -routeWithTimingDriven true -drouteFixAntenna true
+setNanoRouteMode -routeWithTimingDriven true
+if {[lsearch -exact $lib_cells "sky130_fd_sc_hd__diode_2"] >= 0} {
+    setNanoRouteMode -drouteFixAntenna true -routeInsertAntennaDiode true -routeAntennaCellName sky130_fd_sc_hd__diode_2
+}
 routeDesign
 
 setAnalysisMode -analysisType onChipVariation -cppr both
 optDesign -postRoute -setup -hold
 
 # -----------------------------
-# Filler Cells
+# Filler Cells (largest first)
 # -----------------------------
 set filler_cells {}
-foreach pat {sky130_fd_sc_hd__decap_* sky130_fd_sc_hd__fill_*} {
-    foreach c $lib_cells {
-        if {[string match $pat $c]} { lappend filler_cells $c }
+foreach cand {
+    sky130_fd_sc_hd__decap_12 sky130_fd_sc_hd__decap_8 sky130_fd_sc_hd__decap_6
+    sky130_fd_sc_hd__decap_4  sky130_fd_sc_hd__decap_3
+    sky130_fd_sc_hd__fill_8   sky130_fd_sc_hd__fill_4
+    sky130_fd_sc_hd__fill_2   sky130_fd_sc_hd__fill_1
+} {
+    if {[lsearch -exact $lib_cells $cand] >= 0} {
+        lappend filler_cells $cand
     }
 }
 if {[llength $filler_cells] > 0} {
@@ -228,8 +241,8 @@ write_sdf   outputs/${DESIGN}.sdf
 
 if {$GDS_MAP ne ""} {
     streamOut outputs/${DESIGN}.gds -mapFile $GDS_MAP -mode ALL
-} else {
-    streamOut outputs/${DESIGN}.gds -mode ALL
+} elseif {[catch { streamOut outputs/${DESIGN}.gds -mode ALL } gds_err]} {
+    puts "WARNING: streamOut skipped ($gds_err); pass GDS_MAP=... if GDS is needed."
 }
 
 puts "\n=== Innovus PnR done: outputs in build/pnr/outputs, reports in build/pnr/reports ==="

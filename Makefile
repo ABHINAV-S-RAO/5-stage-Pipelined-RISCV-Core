@@ -43,8 +43,12 @@ XRUN    ?= xrun
 GENUS   ?= genus
 INNOVUS ?= innovus
 
+# ---- PDK auto-detection (sibling skywater-pdk if present) -----------------
+PDK_HD_DIR      ?= $(firstword $(wildcard $(ROOT)/../skywater-pdk/libraries/sky130_fd_sc_hd/latest))
+MERGED_CELL_LEF := $(BUILD)/pdk/sky130_fd_sc_hd.lef
+
 # ---- synthesis -------------------------------------------------------------
-SKY130_LIB ?=
+SKY130_LIB ?= $(if $(PDK_HD_DIR),$(firstword $(wildcard $(PDK_HD_DIR)/timing/sky130_fd_sc_hd__tt_025C_1v80.lib)),)
 CLK_PERIOD ?= 10
 IO_PCT     ?= 0.2
 SYN_EFFORT ?= high
@@ -59,8 +63,10 @@ GLS_HALF_PERIOD ?= 5.0
 TB_GLS_SRCS     := $(ROOT)/verif/tb/tb_memory.sv $(ROOT)/verif/tb/tb_gls.sv
 
 # ---- place & route ---------------------------------------------------------
-TECH_LEF        ?=
+TECH_LEF        ?= $(if $(PDK_HD_DIR),$(firstword $(wildcard $(PDK_HD_DIR)/tech/sky130_fd_sc_hd.tlef)),)
 CELL_LEF        ?=
+CELL_LEF_EFF    := $(if $(CELL_LEF),$(CELL_LEF),$(if $(PDK_HD_DIR),$(MERGED_CELL_LEF),))
+PNR_LEF_DEP     := $(if $(CELL_LEF),,$(if $(PDK_HD_DIR),$(MERGED_CELL_LEF),))
 SKY130_LIB_SLOW ?=
 SKY130_LIB_FAST ?=
 QRC_TECH        ?=
@@ -117,7 +123,7 @@ endif
 PLUSARGS = +hex=$(SRC)/prog.hex +tohost=$$(cat $(SRC)/tohost.addr) +trace=$(RUN)/rtl_trace.log \
            +max_cycles=$(MAX_CYCLES) $(if $(filter 1,$(WAVES)),+vcd)
 
-.PHONY: sw sim spike compare regress bp_compare syn syn_sweep gls gls_regress pnr_import pnr golden clean
+.PHONY: sw sim spike compare regress bp_compare syn syn_sweep gls gls_regress pdk_lef pnr_import pnr golden clean
 .SECONDARY:
 
 # ---- software --------------------------------------------------------------
@@ -194,7 +200,7 @@ endif
 	    SKY130_LIB="$(abspath $(SYN_LIB_EFF))" \
 	    CLK_PERIOD=$(CLK_PERIOD) IO_PCT=$(IO_PCT) \
 	    SYN_EFFORT=$(SYN_EFFORT) TNS_OPTO=$(TNS_OPTO) \
-	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF))" \
+	    TECH_LEF="$(if $(CELL_LEF),$(abspath $(TECH_LEF)),)" CELL_LEF="$(abspath $(CELL_LEF))" \
 	    CAP_TABLE="$(abspath $(CAP_TABLE))" QRC_TECH="$(abspath $(QRC_TECH))" \
 	    $(GENUS) -files $(ROOT)/syn/scripts/genus.tcl -log genus
 
@@ -245,6 +251,14 @@ gls_regress:
 	done; \
 	echo "$$fails failing test(s)"; [ $$fails -eq 0 ]
 
+pdk_lef: $(MERGED_CELL_LEF)
+
+$(MERGED_CELL_LEF):
+ifeq ($(PDK_HD_DIR),)
+	$(error set PDK_HD_DIR=/path/to/sky130_fd_sc_hd/latest)
+endif
+	$(PYTHON) $(ROOT)/pnr/scripts/merge_sky130.py $(PDK_HD_DIR) $@
+
 pnr_import:
 	@if [ ! -f "$(BUILD)/syn/netlist/riscv_core.v" ] || [ ! -f "$(BUILD)/syn/netlist/riscv_core.sdc" ]; then \
 	    echo "ERROR: Run 'make syn' first to generate $(BUILD)/syn/netlist/riscv_core.{v,sdc}"; \
@@ -254,9 +268,9 @@ pnr_import:
 	cp $(BUILD)/syn/netlist/riscv_core.v $(BUILD)/syn/netlist/riscv_core.sdc $(ROOT)/pnr/inputs/
 	@echo "Copied Genus netlist and SDC into pnr/inputs/"
 
-pnr:
-ifeq ($(CELL_LEF),)
-	$(error set CELL_LEF=/path/to/sky130_fd_sc_hd.lef (and TECH_LEF=/path/to/sky130_fd_sc_hd.tlef if separate))
+pnr: $(PNR_LEF_DEP)
+ifeq ($(CELL_LEF_EFF),)
+	$(error set CELL_LEF=/path/to/sky130_fd_sc_hd.lef (or PDK_HD_DIR=/path/to/sky130_fd_sc_hd/latest))
 endif
 ifeq ($(SKY130_LIB),)
 	$(error set SKY130_LIB=/path/to/sky130_fd_sc_hd__tt_025C_1v80.lib)
@@ -269,7 +283,7 @@ endif
 	@mkdir -p $(BUILD)/pnr
 	cd $(BUILD)/pnr && ROOT=$(ROOT) \
 	    NETLIST="$(abspath $(NETLIST))" SDC="$(abspath $(SDC))" \
-	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF))" \
+	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF_EFF))" \
 	    SKY130_LIB="$(abspath $(SKY130_LIB))" \
 	    SKY130_LIB_SLOW="$(abspath $(SKY130_LIB_SLOW))" \
 	    SKY130_LIB_FAST="$(abspath $(SKY130_LIB_FAST))" \
