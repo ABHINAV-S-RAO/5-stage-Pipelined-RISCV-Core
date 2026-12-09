@@ -120,17 +120,12 @@ editPin -fixOverlap 1 -spreadType SIDE -side RIGHT  -layer $pin_h -pin {dmem_re 
 setPinAssignMode -pinEditInBatch false
 
 # -----------------------------
-# Power Grid (Ring + Stripes + Follow Pins)
+# Power Grid (Ring + Follow Pins + Stripes + Power Vias)
 # -----------------------------
 addRing -nets [list $PWR_NET $GND_NET] \
         -type core_rings -follow core \
         -layer [list top $pg_h bottom $pg_h left $pg_v right $pg_v] \
         -width 2.0 -spacing 2.0 -offset 2.0 -center 1
-
-addStripe -nets [list $PWR_NET $GND_NET] \
-          -layer $pg_v -direction vertical \
-          -width 1.0 -spacing 1.0 \
-          -set_to_set_distance 40 -start_offset 10 -stop_offset 10
 
 sroute -connect { blockPin padPin padRing corePin floatingStripe } \
        -layerChangeRange [list $bot_sig $top_sig] \
@@ -140,6 +135,13 @@ sroute -connect { blockPin padPin padRing corePin floatingStripe } \
        -crossoverViaLayerRange [list $bot_sig $top_sig] \
        -nets [list $PWR_NET $GND_NET] \
        -allowLayerChange 1
+
+addStripe -nets [list $PWR_NET $GND_NET] \
+          -layer $pg_v -direction vertical \
+          -width 1.0 -spacing 1.0 \
+          -set_to_set_distance 40 -start_offset 10 -stop_offset 10
+
+catch { editPowerVia -add_vias 1 -nets [list $PWR_NET $GND_NET] }
 
 # -----------------------------
 # Well-Tap Cells (SKY130 latch-up rule)
@@ -164,6 +166,7 @@ saveDesign db/${DESIGN}_floorplan.enc
 # Placement & Pre-CTS Timing
 # -----------------------------
 setPlaceMode -fp false
+setOptMode -usefulSkew true
 place_opt_design
 saveDesign db/${DESIGN}_placed.enc
 
@@ -193,7 +196,9 @@ optDesign  -postCTS -hold
 # -----------------------------
 # Routing & Post-Route Optimization
 # -----------------------------
-setNanoRouteMode -routeWithTimingDriven true
+# Keep regular signal tracks on met1+ so wires do not short li1 shapes inside decap/fill cells
+set bot_sig_idx [expr {[lsearch -exact $all_routing $bot_sig] + 1}]
+setNanoRouteMode -routeWithTimingDriven true -routeBottomRoutingLayer $bot_sig_idx
 if {[lsearch -exact $lib_cells "sky130_fd_sc_hd__diode_2"] >= 0} {
     setNanoRouteMode -drouteFixAntenna true -routeInsertAntennaDiode true -routeAntennaCellName sky130_fd_sc_hd__diode_2
 }
@@ -203,7 +208,7 @@ setAnalysisMode -analysisType onChipVariation -cppr both
 optDesign -postRoute -setup -hold
 
 # -----------------------------
-# Filler Cells (largest first)
+# Filler Cells (largest first) + ECO route cleanup
 # -----------------------------
 set filler_cells {}
 foreach cand {
@@ -218,6 +223,7 @@ foreach cand {
 }
 if {[llength $filler_cells] > 0} {
     addFiller -cell $filler_cells -prefix FILLER
+    ecoRoute -fix_drc
 } else {
     puts "WARNING: No SKY130 filler/decap cells found in LEF; skipping addFiller."
 }
