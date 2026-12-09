@@ -81,24 +81,26 @@ if {[llength $sig_layers] < 2} {
 
 set bot_sig [lindex $sig_layers 0]
 set top_sig [lindex $sig_layers end]
+set bot_sig_idx [expr {[lsearch -exact $all_routing $bot_sig] + 1}]
 set pg_h    $top_sig
 set pg_v    [lindex $sig_layers end-1]
 set pin_h   [expr {[lsearch -exact $sig_layers "met3"] >= 0 ? "met3" : $pg_v}]
 set pin_v   [expr {[lsearch -exact $sig_layers "met2"] >= 0 ? "met2" : $bot_sig}]
 
+# Keep CTS and signal routing on met1+ so wires do not short li1 shapes in decap/fill cells
+setDesignMode -bottomRoutingLayer $bot_sig_idx
+
 set all_sites [dbGet head.sites.name]
 set default_site [expr {[lsearch -exact $all_sites "unithd"] >= 0 ? "unithd" : [lindex $all_sites 0]}]
 set SITE [get_env SITE $default_site]
 
-puts "=== PnR Config: site=$SITE sig_layers=($bot_sig..$top_sig) pg=($pg_h/$pg_v) ==="
+puts "=== PnR Config: site=$SITE sig_layers=($bot_sig..$top_sig, bottomIdx=$bot_sig_idx) pg=($pg_h/$pg_v) ==="
 
 # -----------------------------
 # Power / Ground Connectivity
 # -----------------------------
 globalNetConnect $PWR_NET -type pgpin -pin $PWR_NET -inst * -override
 globalNetConnect $GND_NET -type pgpin -pin $GND_NET -inst * -override
-catch { globalNetConnect $PWR_NET -type pgpin -pin VPB -inst * -override }
-catch { globalNetConnect $GND_NET -type pgpin -pin VNB -inst * -override }
 globalNetConnect $PWR_NET -type tiehi -inst * -override
 globalNetConnect $GND_NET -type tielo -inst * -override
 
@@ -196,9 +198,7 @@ optDesign  -postCTS -hold
 # -----------------------------
 # Routing & Post-Route Optimization
 # -----------------------------
-# Keep regular signal tracks on met1+ so wires do not short li1 shapes inside decap/fill cells
-set bot_sig_idx [expr {[lsearch -exact $all_routing $bot_sig] + 1}]
-setNanoRouteMode -routeWithTimingDriven true -routeBottomRoutingLayer $bot_sig_idx
+setNanoRouteMode -routeWithTimingDriven true
 if {[lsearch -exact $lib_cells "sky130_fd_sc_hd__diode_2"] >= 0} {
     setNanoRouteMode -drouteFixAntenna true -routeInsertAntennaDiode true -routeAntennaCellName sky130_fd_sc_hd__diode_2
 }
