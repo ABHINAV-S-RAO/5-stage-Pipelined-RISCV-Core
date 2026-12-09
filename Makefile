@@ -44,8 +44,9 @@ GENUS   ?= genus
 INNOVUS ?= innovus
 
 # ---- PDK auto-detection (sibling skywater-pdk if present) -----------------
-PDK_HD_DIR      ?= $(firstword $(wildcard $(ROOT)/../skywater-pdk/libraries/sky130_fd_sc_hd/latest))
-MERGED_CELL_LEF := $(BUILD)/pdk/sky130_fd_sc_hd.lef
+PDK_HD_DIR       ?= $(firstword $(wildcard $(ROOT)/../skywater-pdk/libraries/sky130_fd_sc_hd/latest))
+MERGED_CELL_LEF  := $(BUILD)/pdk/sky130_fd_sc_hd.lef
+PATCHED_TECH_LEF := $(BUILD)/pdk/sky130_fd_sc_hd.tlef
 
 # ---- synthesis -------------------------------------------------------------
 SKY130_LIB ?= $(if $(PDK_HD_DIR),$(firstword $(wildcard $(PDK_HD_DIR)/timing/sky130_fd_sc_hd__tt_025C_1v80.lib)),)
@@ -63,10 +64,11 @@ GLS_HALF_PERIOD ?= 5.0
 TB_GLS_SRCS     := $(ROOT)/verif/tb/tb_memory.sv $(ROOT)/verif/tb/tb_gls.sv
 
 # ---- place & route ---------------------------------------------------------
-TECH_LEF        ?= $(if $(PDK_HD_DIR),$(firstword $(wildcard $(PDK_HD_DIR)/tech/sky130_fd_sc_hd.tlef)),)
+TECH_LEF        ?=
+TECH_LEF_EFF    := $(if $(TECH_LEF),$(TECH_LEF),$(if $(PDK_HD_DIR),$(PATCHED_TECH_LEF),))
 CELL_LEF        ?=
 CELL_LEF_EFF    := $(if $(CELL_LEF),$(CELL_LEF),$(if $(PDK_HD_DIR),$(MERGED_CELL_LEF),))
-PNR_LEF_DEP     := $(if $(CELL_LEF),,$(if $(PDK_HD_DIR),$(MERGED_CELL_LEF),))
+PNR_LEF_DEP     := $(if $(and $(CELL_LEF),$(TECH_LEF)),,$(if $(PDK_HD_DIR),$(PATCHED_TECH_LEF),))
 SKY130_LIB_SLOW ?=
 SKY130_LIB_FAST ?=
 QRC_TECH        ?=
@@ -251,13 +253,16 @@ gls_regress:
 	done; \
 	echo "$$fails failing test(s)"; [ $$fails -eq 0 ]
 
-pdk_lef: $(MERGED_CELL_LEF)
+pdk_lef: $(PATCHED_TECH_LEF) $(MERGED_CELL_LEF)
 
-$(MERGED_CELL_LEF):
+$(PATCHED_TECH_LEF): $(ROOT)/pnr/scripts/merge_sky130.py
 ifeq ($(PDK_HD_DIR),)
 	$(error set PDK_HD_DIR=/path/to/sky130_fd_sc_hd/latest)
 endif
-	$(PYTHON) $(ROOT)/pnr/scripts/merge_sky130.py $(PDK_HD_DIR) $@
+	$(PYTHON) $(ROOT)/pnr/scripts/merge_sky130.py $(PDK_HD_DIR) $(MERGED_CELL_LEF) --tlef-out $(PATCHED_TECH_LEF)
+
+$(MERGED_CELL_LEF): $(PATCHED_TECH_LEF)
+	@test -f $@ || $(PYTHON) $(ROOT)/pnr/scripts/merge_sky130.py $(PDK_HD_DIR) $(MERGED_CELL_LEF) --tlef-out $(PATCHED_TECH_LEF)
 
 pnr_import:
 	@if [ ! -f "$(BUILD)/syn/netlist/riscv_core.v" ] || [ ! -f "$(BUILD)/syn/netlist/riscv_core.sdc" ]; then \
@@ -283,7 +288,7 @@ endif
 	@mkdir -p $(BUILD)/pnr
 	cd $(BUILD)/pnr && ROOT=$(ROOT) \
 	    NETLIST="$(abspath $(NETLIST))" SDC="$(abspath $(SDC))" \
-	    TECH_LEF="$(abspath $(TECH_LEF))" CELL_LEF="$(abspath $(CELL_LEF_EFF))" \
+	    TECH_LEF="$(abspath $(TECH_LEF_EFF))" CELL_LEF="$(abspath $(CELL_LEF_EFF))" \
 	    SKY130_LIB="$(abspath $(SKY130_LIB))" \
 	    SKY130_LIB_SLOW="$(abspath $(SKY130_LIB_SLOW))" \
 	    SKY130_LIB_FAST="$(abspath $(SKY130_LIB_FAST))" \
